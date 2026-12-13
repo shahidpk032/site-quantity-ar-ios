@@ -1,0 +1,9 @@
+SiteQuantityAR.xcodeproj/
+DD/
+SourcePackages/
+build.log
+Config/Local.xcconfig
+*.p8
+*.p12
+*.mobileprovision
+.DS_Store

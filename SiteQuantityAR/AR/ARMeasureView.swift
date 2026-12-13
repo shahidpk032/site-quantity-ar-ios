@@ -1,0 +1,255 @@
+import SwiftUI
+import ARKit
+import SceneKit
+import AVFoundation
+
+enum MeasureMode { case polygon, distance }
+
+struct MeasureResult {
+    var value: Double        // m² for polygon, m for distance
+    var perimeter: Double
+    var snapshot: UIImage?
+}
+
+enum MeasureTarget: String, Identifiable {
+    case area, depth, length, span, spacing, matArea
+    var id: String { rawValue }
+    var mode: MeasureMode { (self == .area || self == .matArea) ? .polygon : .distance }
+    var title: String {
+        switch self {
+        case .area: return "Tap the corners of the slab / footing / column"
+        case .matArea: return "Tap the corners of the rebar mat"
+        case .depth: return "Measure depth / thickness: top point, then bottom point"
+        case .length: return "Measure one bar: start, then end"
+        case .span: return "Measure the span across the bars"
+        case .spacing: return "Measure bar spacing: centre of one bar to the next"
+        }
+    }
+}
+
+/// Full-screen live AR camera. NO ad banner here (never over the camera).
+struct ARMeasureView: View {
+    let target: MeasureTarget
+    let onDone: (MeasureResult) -> Void
+    @Environment(\.dismiss) var dismiss
+    @StateObject var ctl = MeasureController()
+
+    var body: some View {
+        ZStack {
+            ARViewContainer(view: ctl.sceneView).ignoresSafeArea()
+            Crosshair(color: ctl.hasHit ? .green : .white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            VStack(spacing: 10) {
+                HStack(alignment: .top) {
+                    Text(target.title).font(.subheadline.bold()).foregroundColor(.white)
+                    Spacer()
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark.circle.fill").font(.title).foregroundColor(.white)
+                    }
+                }
+                .padding(12)
+                .background(Color.black.opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                if let f = ctl.failure {
+                    Text(f).foregroundColor(.white).padding().background(Color.red.opacity(0.8)).clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                Spacer()
+                Text(ctl.live)
+                    .font(.headline.monospacedDigit())
+                    .foregroundColor(.white)
+                    .padding(10)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.black.opacity(0.55))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                HStack(spacing: 10) {
+                    Button { ctl.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                        .buttonStyle(PrimaryButtonStyle(color: Brand.ink))
+                        .disabled(ctl.points.isEmpty)
+                    Button { ctl.addPoint() } label: { Label("Add point", systemImage: "plus.circle.fill") }
+                        .buttonStyle(PrimaryButtonStyle(color: Brand.amber))
+                        .disabled(!ctl.hasHit || (target.mode == .distance && ctl.points.count >= 2))
+                    Button { finish() } label: { Label("Use", systemImage: "checkmark") }
+                        .buttonStyle(PrimaryButtonStyle())
+                        .disabled(!ctl.isComplete)
+                }
+                Text("Accuracy ±2–5%: for ordering, not billing.").font(.caption).foregroundColor(.white.opacity(0.85))
+            }
+            .padding()
+        }
+        .onAppear {
+            ctl.mode = target.mode
+            ctl.start()
+        }
+        .onDisappear { ctl.stop() }
+    }
+
+    func finish() {
+        let snap = ctl.sceneView.snapshot()
+        let v = ctl.mode == .polygon ? Geo.polygonArea(ctl.points) : Geo.perimeter(ctl.points, closed: false)
+        onDone(MeasureResult(value: v, perimeter: Geo.perimeter(ctl.points, closed: ctl.mode == .polygon), snapshot: snap))
+        dismiss()
+    }
+}
+
+struct Crosshair: View {
+    let color: Color
+    var body: some View {
+        ZStack {
+            Rectangle().fill(color).frame(width: 30, height: 2)
+            Rectangle().fill(color).frame(width: 2, height: 30)
+            Circle().stroke(color, lineWidth: 2).frame(width: 14, height: 14)
+        }
+        .shadow(color: .black.opacity(0.6), radius: 1)
+    }
+}
+
+struct ARViewContainer: UIViewRepresentable {
+    let view: UIView
+    func makeUIView(context: Context) -> UIView { view }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
+final class MeasureController: NSObject, ObservableObject {
+    let sceneView = ARSCNView(frame: .zero)
+    var mode: MeasureMode = .polygon
+    @Published var points: [SIMD3<Float>] = []
+    @Published var live = "Move the phone slowly to find the surface…"
+    @Published var hasHit = false
+    @Published var failure: String?
+    var currentHit: SIMD3<Float>?
+    let root = SCNNode()
+    let preview = SCNNode()
+    var timer: Timer?
+
+    var isComplete: Bool { mode == .polygon ? points.count >= 3 : points.count == 2 }
+
+    override init() {
+        super.init()
+        sceneView.scene = SCNScene()
+        sceneView.automaticallyUpdatesLighting = true
+        sceneView.scene.rootNode.addChildNode(root)
+        sceneView.scene.rootNode.addChildNode(preview)
+    }
+
+    func start() {
+        guard ARWorldTrackingConfiguration.isSupported else {
+            failure = "This iPhone does not support ARKit world tracking. Use manual entry instead."
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: run()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { ok in
+                DispatchQueue.main.async {
+                    if ok { self.run() } else { self.failure = "Camera permission is needed for AR measuring." }
+                }
+            }
+        default:
+            failure = "Camera permission is needed. Allow it in Settings › Site Quantity AR › Camera."
+        }
+    }
+
+    func run() {
+        let cfg = ARWorldTrackingConfiguration()
+        cfg.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            cfg.sceneReconstruction = .mesh   // LiDAR: sharper raycasts on edges / formwork
+        }
+        sceneView.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
+        UIApplication.shared.isIdleTimerDisabled = true
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        sceneView.session.pause()
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    func raycastCenter() -> SIMD3<Float>? {
+        let c = CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
+        for allow in [ARRaycastQuery.Target.existingPlaneGeometry, .estimatedPlane] {
+            if let q = sceneView.raycastQuery(from: c, allowing: allow, alignment: .any),
+               let r = sceneView.session.raycast(q).first {
+                let t = r.worldTransform.columns.3
+                return SIMD3<Float>(t.x, t.y, t.z)
+            }
+        }
+        return nil
+    }
+
+    func tick() {
+        currentHit = raycastCenter()
+        hasHit = currentHit != nil
+        preview.childNodes.forEach { $0.removeFromParentNode() }
+        if let h = currentHit, let last = points.last, !(mode == .distance && points.count >= 2) {
+            preview.addChildNode(MeasureController.line(last, h, color: UIColor.white.withAlphaComponent(0.8)))
+        }
+        updateText()
+    }
+
+    func updateText() {
+        if mode == .polygon {
+            var pts = points
+            if let h = currentHit, points.count >= 2 { pts.append(h) }
+            let a = Geo.polygonArea(isComplete ? points : pts)
+            let next = (currentHit != nil && points.last != nil) ? Double(simd_distance(points.last!, currentHit!)) : 0
+            live = "Corners \(points.count) · Area \(Fmt.n(a)) m² · Edge \(Fmt.n(next)) m"
+        } else {
+            if points.count == 2 {
+                live = "Distance \(Fmt.n(Double(simd_distance(points[0], points[1])), 3)) m"
+            } else if let p = points.first, let h = currentHit {
+                live = "Distance \(Fmt.n(Double(simd_distance(p, h)), 3)) m (live)"
+            } else {
+                live = hasHit ? "Put the cross on the first point and tap Add point" : "Move the phone slowly to find the surface…"
+            }
+        }
+    }
+
+    func addPoint() {
+        guard let h = currentHit else { return }
+        if mode == .distance && points.count >= 2 { return }
+        points.append(h)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        redraw()
+    }
+
+    func undo() {
+        if !points.isEmpty { points.removeLast() }
+        redraw()
+    }
+
+    func redraw() {
+        root.childNodes.forEach { $0.removeFromParentNode() }
+        for (i, p) in points.enumerated() {
+            let s = SCNSphere(radius: 0.008)
+            s.firstMaterial?.diffuse.contents = UIColor.systemOrange
+            s.firstMaterial?.lightingModel = .constant
+            let n = SCNNode(geometry: s)
+            n.simdPosition = p
+            root.addChildNode(n)
+            if i > 0 { root.addChildNode(MeasureController.line(points[i - 1], p, color: .systemYellow)) }
+        }
+        if mode == .polygon && points.count >= 3 {
+            root.addChildNode(MeasureController.line(points[points.count - 1], points[0], color: .systemYellow))
+        }
+        updateText()
+    }
+
+    static func line(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor) -> SCNNode {
+        let v = b - a
+        let len = simd_length(v)
+        let cyl = SCNCylinder(radius: 0.003, height: CGFloat(max(len, 0.0001)))
+        cyl.firstMaterial?.diffuse.contents = color
+        cyl.firstMaterial?.lightingModel = .constant
+        let n = SCNNode(geometry: cyl)
+        n.simdPosition = (a + b) / 2
+        let up = SIMD3<Float>(0, 1, 0)
+        if len > 0.0001 { n.simdOrientation = simd_quatf(from: up, to: v / len) }
+        return n
+    }
+}

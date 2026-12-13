@@ -1,0 +1,14 @@
+// Shared build settings. Account-specific overrides go in the optional Config/Local.xcconfig (never committed).
+
+// Apple Developer Team ID (same team as Echo Bounce / Tendon AR / nammale-ios).
+SQ_DEVELOPMENT_TEAM = J35LR8WZ6W
+
+// ============================== ADMOB (iOS) — ONE PLACE ==============================
+// Currently the official Google TEST IDs. Swap these two lines for the live Site Quantity AR iOS IDs
+// (publisher pub-7031239607366443) before the public App Store release.
+// (Single slashes only: "//" starts a comment in .xcconfig files.)
+ADMOB_APP_ID = ca-app-pub-3940256099942544~1458002511
+ADMOB_BANNER_UNIT_ID = ca-app-pub-3940256099942544/2934735716
+// =====================================================================================
+
+#include? "Local.xcconfig"
