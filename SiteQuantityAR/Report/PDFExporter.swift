@@ -15,7 +15,7 @@ enum PDFExporter {
                 var y: CGFloat = 0
                 var pageNo = 0
 
-                func draw(_ s: String, x: CGFloat, w: CGFloat, font: UIFont, color: UIColor = ink, align: NSTextAlignment = .left) -> CGFloat {
+                func draw(_ s: String, x: CGFloat, w: CGFloat, font: UIFont, color: UIColor = Brand.uiInk, align: NSTextAlignment = .left) -> CGFloat {
                     let ps = NSMutableParagraphStyle()
                     ps.alignment = align
                     let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: ps]
