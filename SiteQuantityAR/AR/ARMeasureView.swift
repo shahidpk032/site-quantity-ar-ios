@@ -9,6 +9,7 @@ struct MeasureResult {
     var value: Double        // m² for polygon, m for distance
     var perimeter: Double
     var snapshot: UIImage?
+    var points: [SIMD3<Float>] = []   // tapped corners / end points, world space (m)
 }
 
 enum MeasureTarget: String, Identifiable {
@@ -92,7 +93,7 @@ struct ARMeasureView: View {
     func finish() {
         let snap = ctl.sceneView.snapshot()
         let v = ctl.mode == .polygon ? Geo.polygonArea(ctl.points) : Geo.perimeter(ctl.points, closed: false)
-        onDone(MeasureResult(value: v, perimeter: Geo.perimeter(ctl.points, closed: ctl.mode == .polygon), snapshot: snap))
+        onDone(MeasureResult(value: v, perimeter: Geo.perimeter(ctl.points, closed: ctl.mode == .polygon), snapshot: snap, points: ctl.points))
         dismiss()
     }
 }
@@ -130,6 +131,8 @@ final class MeasureController: NSObject, ObservableObject {
     let root = SCNNode()
     let preview = SCNNode()
     var timer: Timer?
+    var link: CADisplayLink?
+    var tags: [MeasureTag] = []
 
     var isComplete: Bool { mode == .polygon ? points.count >= 3 : points.count == 2 }
 
@@ -193,11 +196,17 @@ final class MeasureController: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
+        link?.invalidate()
+        link = CADisplayLink(target: self, selector: #selector(refreshTags))
+        link?.add(to: .main, forMode: .common)
     }
 
     func stop() {
         timer?.invalidate()
         timer = nil
+        link?.invalidate()
+        link = nil
+        tags.forEach { $0.isHidden = true }
         sceneView.session.pause()
         UIApplication.shared.isIdleTimerDisabled = false
     }
@@ -273,6 +282,50 @@ final class MeasureController: NSObject, ObservableObject {
         updateText()
     }
 
+    // MARK: live measurement labels (UIKit overlay, projected every frame; never takes touches)
+    struct TagSpec { var text: String; var world: SIMD3<Float>; var isArea: Bool }
+
+    @objc func refreshTags() {
+        var specs: [TagSpec] = []
+        let pts = points
+        func seg(_ a: SIMD3<Float>, _ b: SIMD3<Float>) {
+            specs.append(TagSpec(text: Fmt.n(Double(simd_distance(a, b)), 3) + " m", world: (a + b) / 2, isArea: false))
+        }
+        if pts.count >= 2 { for i in 1..<pts.count { seg(pts[i - 1], pts[i]) } }
+        if mode == .polygon && pts.count >= 3 { seg(pts[pts.count - 1], pts[0]) }
+        if let h = currentHit, let last = pts.last, !(mode == .distance && pts.count >= 2) { seg(last, h) }
+        if mode == .polygon && pts.count >= 3 {
+            let c = pts.reduce(SIMD3<Float>(0, 0, 0), +) / Float(pts.count)
+            specs.append(TagSpec(text: "Area " + Fmt.n(Geo.polygonArea(pts)) + " m²", world: c, isArea: true))
+        }
+        while tags.count < specs.count {
+            let t = MeasureTag()
+            t.isUserInteractionEnabled = false
+            sceneView.addSubview(t)
+            tags.append(t)
+        }
+        let b = sceneView.bounds
+        let safe = sceneView.safeAreaInsets
+        let topLimit = safe.top + 120          // keep clear of the instruction panel and close button
+        let bottomLimit = b.height - safe.bottom - 215   // keep clear of the live readout and Undo / Add point / Use buttons
+        let cross = CGRect(x: b.midX - 34, y: b.midY - 34, width: 68, height: 68)
+        let pov = sceneView.pointOfView
+        for (i, t) in tags.enumerated() {
+            guard i < specs.count, let pov = pov else { t.isHidden = true; continue }
+            let s = specs[i]
+            if pov.simdConvertPosition(s.world, from: nil).z > -0.05 { t.isHidden = true; continue }
+            let sp = sceneView.projectPoint(SCNVector3(s.world.x, s.world.y, s.world.z))
+            if sp.z < 0 || sp.z > 1 { t.isHidden = true; continue }
+            t.set(text: s.text, area: s.isArea)
+            let size = t.intrinsicContentSize
+            var f = CGRect(x: CGFloat(sp.x) - size.width / 2, y: CGFloat(sp.y) - size.height / 2, width: size.width, height: size.height)
+            if f.intersects(cross) { f.origin.y = cross.minY - size.height - 6 }   // never cover the crosshair
+            if f.minX < 6 || f.maxX > b.width - 6 || f.midY < topLimit || f.midY > bottomLimit { t.isHidden = true; continue }
+            t.frame = f
+            t.isHidden = false
+        }
+    }
+
     static func line(_ a: SIMD3<Float>, _ b: SIMD3<Float>, color: UIColor) -> SCNNode {
         let v = b - a
         let len = simd_length(v)
@@ -284,5 +337,30 @@ final class MeasureController: NSObject, ObservableObject {
         let up = SIMD3<Float>(0, 1, 0)
         if len > 0.0001 { n.simdOrientation = simd_quatf(from: up, to: v / len) }
         return n
+    }
+}
+
+/// White text on a dark rounded background, used for live segment / area labels in the AR view.
+final class MeasureTag: UILabel {
+    let pad = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        font = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        textColor = .white
+        textAlignment = .center
+        layer.cornerRadius = 8
+        clipsToBounds = true
+        isHidden = true
+        set(text: "", area: false)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func set(text t: String, area: Bool) {
+        if self.text != t { self.text = t }
+        backgroundColor = area ? Brand.uiTeal.withAlphaComponent(0.92) : UIColor.black.withAlphaComponent(0.72)
+    }
+    override func drawText(in rect: CGRect) { super.drawText(in: rect.inset(by: pad)) }
+    override var intrinsicContentSize: CGSize {
+        let s = super.intrinsicContentSize
+        return CGSize(width: s.width + pad.left + pad.right, height: s.height + pad.top + pad.bottom)
     }
 }

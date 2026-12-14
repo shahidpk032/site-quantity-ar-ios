@@ -221,6 +221,7 @@ struct ConcreteEditor: View {
         switch t {
         case .area, .matArea:
             e.area = r.value
+            if let q = Geo.quadSides(r.points) { lenL = q.length; lenW = q.width }   // exactly 4 corners only
             e.scannedVolume = nil
             e.method = .arCorners
             if let p = store.savePhoto(r.snapshot) { e.photo = p }

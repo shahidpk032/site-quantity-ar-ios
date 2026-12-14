@@ -22,6 +22,17 @@ enum Geo {
         return s
     }
 
+    /// For exactly 4 tapped corners (in order round the outline): Length = average of the longer pair of
+    /// opposite sides, Width = average of the other pair, metres rounded to 3 decimals. Otherwise nil.
+    static func quadSides(_ p: [SIMD3<Float>]) -> (length: Double, width: Double)? {
+        guard p.count == 4 else { return nil }
+        func d(_ i: Int, _ j: Int) -> Double { Double(simd_distance(p[i], p[j])) }
+        func r3(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
+        let a = (d(0, 1) + d(2, 3)) / 2
+        let b = (d(1, 2) + d(3, 0)) / 2
+        return (r3(max(a, b)), r3(min(a, b)))
+    }
+
     /// Shoelace area of a 2D polygon.
     static func area2D(_ p: [SIMD2<Float>]) -> Double {
         guard p.count >= 3 else { return 0 }
