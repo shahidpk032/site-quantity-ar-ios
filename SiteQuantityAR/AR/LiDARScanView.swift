@@ -42,6 +42,10 @@ struct LiDARScanView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let f = ctl.failure {
                     Text(f).foregroundColor(.white).padding().background(Color.red.opacity(0.8)).clipShape(RoundedRectangle(cornerRadius: 10))
+                } else if let n = ctl.notice ?? (ctl.hasHit ? nil : ctl.hint) {
+                    Text(n).font(.subheadline.bold()).foregroundColor(.white).multilineTextAlignment(.center)
+                        .padding(10).background((ctl.notice != nil ? Color.red : Color.black).opacity(0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 Spacer()
                 Text(ctl.status)
@@ -66,7 +70,6 @@ struct LiDARScanView: View {
                             .disabled(ctl.rim.isEmpty)
                         Button { ctl.addRim() } label: { Label("Add rim point", systemImage: "plus.circle.fill") }
                             .buttonStyle(PrimaryButtonStyle(color: Brand.amber))
-                            .disabled(!ctl.hasHit)
                         Button { ctl.scanning = true } label: { Label("Scan", systemImage: "cube.transparent") }
                             .buttonStyle(PrimaryButtonStyle())
                             .disabled(ctl.rim.count < 3)
@@ -100,6 +103,10 @@ final class ScanController: NSObject, ObservableObject {
     @Published var hasHit = false
     @Published var status = "Looking for surfaces…"
     @Published var failure: String?
+    @Published var notice: String?
+    @Published var hint: String = "Move the phone slowly to find the surface…"
+    var noticeToken = 0
+    let haptic = UIImpactFeedbackGenerator(style: .light)
     @Published var volume: Double = 0
     @Published var rimArea: Double = 0
     @Published var avgDepth: Double = 0
@@ -108,6 +115,33 @@ final class ScanController: NSObject, ObservableObject {
     var markers: [AnchorEntity] = []
     var timer: Timer?
     var lastCompute: TimeInterval = 0
+
+    override init() {
+        super.init()
+        arView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(handleTap(_:))))
+        ARHit.addCoaching(to: arView, session: arView.session)
+    }
+
+    /// Tapping the camera view directly places a rim point (buttons sit above and take their own taps).
+    @objc func handleTap(_ g: UITapGestureRecognizer) {
+        if !scanning { addRim(at: g.location(in: arView)) }
+    }
+
+    func hit(at p: CGPoint) -> SIMD3<Float>? {
+        ARHit.raycast(session: arView.session, viewSize: arView.bounds.size, point: p) { t in
+            self.arView.makeRaycastQuery(from: p, allowing: t, alignment: .any)
+        }
+    }
+
+    func flash(_ text: String) {
+        noticeToken += 1
+        let tok = noticeToken
+        notice = text
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            if let self = self, self.noticeToken == tok { self.notice = nil }
+        }
+    }
 
     func start() {
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else {
@@ -146,14 +180,11 @@ final class ScanController: NSObject, ObservableObject {
     }
 
     func tick() {
-        let c = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        if let r = arView.raycast(from: c, allowing: .estimatedPlane, alignment: .any).first {
-            let t = r.worldTransform.columns.3
-            currentHit = SIMD3<Float>(t.x, t.y, t.z)
-        } else {
-            currentHit = nil
-        }
-        hasHit = currentHit != nil
+        currentHit = hit(at: CGPoint(x: arView.bounds.midX, y: arView.bounds.midY))
+        let h = currentHit != nil
+        if h != hasHit { hasHit = h }
+        let newHint = ARHit.reason(arView.session.currentFrame)
+        if newHint != hint { hint = newHint }
         if scanning {
             let now = Date().timeIntervalSince1970
             if now - lastCompute > 1.5 {
@@ -162,19 +193,24 @@ final class ScanController: NSObject, ObservableObject {
             }
         } else {
             rimArea = Geo.area2D(rim.map { SIMD2<Float>($0.x, $0.z) })
-            status = "Rim points \(rim.count) · Plan area \(Fmt.n(rimArea)) m²"
+            let t = "Rim points \(rim.count) · Plan area \(Fmt.n(rimArea)) m²"
+            if t != status { status = t }
         }
     }
 
-    func addRim() {
-        guard let h = currentHit else { return }
+    func addRim(at p: CGPoint? = nil) {
+        let target = p ?? CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        guard let h = hit(at: target) ?? (p == nil ? currentHit : nil) else {
+            flash(ARHit.reason(arView.session.currentFrame))
+            return
+        }
         rim.append(h)
         let a = AnchorEntity(world: h)
         let s = ModelEntity(mesh: .generateSphere(radius: 0.02), materials: [SimpleMaterial(color: .systemOrange, isMetallic: false)])
         a.addChild(s)
         arView.scene.addAnchor(a)
         markers.append(a)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        haptic.impactOccurred()
     }
 
     func undo() {

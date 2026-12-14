@@ -30,6 +30,16 @@ struct Card<Content: View>: View {
 struct PrimaryButtonStyle: ButtonStyle {
     var color: Color = Brand.teal
     func makeBody(configuration: Configuration) -> some View {
+        PrimaryButtonBody(configuration: configuration, color: color)
+    }
+}
+
+/// Same look as before; disabled buttons are visibly faded.
+private struct PrimaryButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let color: Color
+    @Environment(\.isEnabled) private var isEnabled
+    var body: some View {
         configuration.label
             .font(.headline)
             .foregroundColor(.white)
@@ -37,6 +47,7 @@ struct PrimaryButtonStyle: ButtonStyle {
             .frame(maxWidth: .infinity, minHeight: 48)
             .background(color.opacity(configuration.isPressed ? 0.8 : 1))
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .opacity(isEnabled ? 1 : 0.4)
     }
 }
 

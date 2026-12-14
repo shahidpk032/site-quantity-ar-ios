@@ -54,6 +54,10 @@ struct ARMeasureView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let f = ctl.failure {
                     Text(f).foregroundColor(.white).padding().background(Color.red.opacity(0.8)).clipShape(RoundedRectangle(cornerRadius: 10))
+                } else if let n = ctl.notice ?? (ctl.hasHit ? nil : ctl.hint) {
+                    Text(n).font(.subheadline.bold()).foregroundColor(.white).multilineTextAlignment(.center)
+                        .padding(10).background((ctl.notice != nil ? Color.red : Color.black).opacity(0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
                 Spacer()
                 Text(ctl.live)
@@ -69,7 +73,7 @@ struct ARMeasureView: View {
                         .disabled(ctl.points.isEmpty)
                     Button { ctl.addPoint() } label: { Label("Add point", systemImage: "plus.circle.fill") }
                         .buttonStyle(PrimaryButtonStyle(color: Brand.amber))
-                        .disabled(!ctl.hasHit || (target.mode == .distance && ctl.points.count >= 2))
+                        .disabled(target.mode == .distance && ctl.points.count >= 2)
                     Button { finish() } label: { Label("Use", systemImage: "checkmark") }
                         .buttonStyle(PrimaryButtonStyle())
                         .disabled(!ctl.isComplete)
@@ -118,6 +122,10 @@ final class MeasureController: NSObject, ObservableObject {
     @Published var live = "Move the phone slowly to find the surface…"
     @Published var hasHit = false
     @Published var failure: String?
+    @Published var notice: String?
+    @Published var hint: String = "Move the phone slowly to find the surface…"
+    var noticeToken = 0
+    let haptic = UIImpactFeedbackGenerator(style: .light)
     var currentHit: SIMD3<Float>?
     let root = SCNNode()
     let preview = SCNNode()
@@ -131,6 +139,30 @@ final class MeasureController: NSObject, ObservableObject {
         sceneView.automaticallyUpdatesLighting = true
         sceneView.scene.rootNode.addChildNode(root)
         sceneView.scene.rootNode.addChildNode(preview)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        sceneView.addGestureRecognizer(tap)
+        ARHit.addCoaching(to: sceneView, session: sceneView.session)
+    }
+
+    /// Tapping the camera view directly places a point where you tapped (buttons sit above this and take their own taps).
+    @objc func handleTap(_ g: UITapGestureRecognizer) {
+        addPoint(at: g.location(in: sceneView))
+    }
+
+    func hit(at p: CGPoint) -> SIMD3<Float>? {
+        ARHit.raycast(session: sceneView.session, viewSize: sceneView.bounds.size, point: p) { t in
+            self.sceneView.raycastQuery(from: p, allowing: t, alignment: .any)
+        }
+    }
+
+    func flash(_ text: String) {
+        noticeToken += 1
+        let tok = noticeToken
+        notice = text
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            if let self = self, self.noticeToken == tok { self.notice = nil }
+        }
     }
 
     func start() {
@@ -171,20 +203,15 @@ final class MeasureController: NSObject, ObservableObject {
     }
 
     func raycastCenter() -> SIMD3<Float>? {
-        let c = CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
-        for allow in [ARRaycastQuery.Target.existingPlaneGeometry, .estimatedPlane] {
-            if let q = sceneView.raycastQuery(from: c, allowing: allow, alignment: .any),
-               let r = sceneView.session.raycast(q).first {
-                let t = r.worldTransform.columns.3
-                return SIMD3<Float>(t.x, t.y, t.z)
-            }
-        }
-        return nil
+        hit(at: CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY))
     }
 
     func tick() {
         currentHit = raycastCenter()
-        hasHit = currentHit != nil
+        let h = currentHit != nil
+        if h != hasHit { hasHit = h }
+        let newHint = ARHit.reason(sceneView.session.currentFrame)
+        if newHint != hint { hint = newHint }
         preview.childNodes.forEach { $0.removeFromParentNode() }
         if let h = currentHit, let last = points.last, !(mode == .distance && points.count >= 2) {
             preview.addChildNode(MeasureController.line(last, h, color: UIColor.white.withAlphaComponent(0.8)))
@@ -198,7 +225,8 @@ final class MeasureController: NSObject, ObservableObject {
             if let h = currentHit, points.count >= 2 { pts.append(h) }
             let a = Geo.polygonArea(isComplete ? points : pts)
             let next = (currentHit != nil && points.last != nil) ? Double(simd_distance(points.last!, currentHit!)) : 0
-            live = "Corners \(points.count) · Area \(Fmt.n(a)) m² · Edge \(Fmt.n(next)) m"
+            let t = "Corners \(points.count) · Area \(Fmt.n(a)) m² · Edge \(Fmt.n(next)) m"
+            if t != live { live = t }
         } else {
             if points.count == 2 {
                 live = "Distance \(Fmt.n(Double(simd_distance(points[0], points[1])), 3)) m"
@@ -210,11 +238,16 @@ final class MeasureController: NSObject, ObservableObject {
         }
     }
 
-    func addPoint() {
-        guard let h = currentHit else { return }
+    func addPoint(at p: CGPoint? = nil) {
         if mode == .distance && points.count >= 2 { return }
+        // Re-check right now (the 0.1 s live hit may be stale); never fail silently.
+        let target = p ?? CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
+        guard let h = hit(at: target) ?? (p == nil ? currentHit : nil) else {
+            flash(ARHit.reason(sceneView.session.currentFrame))
+            return
+        }
         points.append(h)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        haptic.impactOccurred()
         redraw()
     }
 
