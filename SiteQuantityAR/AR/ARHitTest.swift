@@ -49,13 +49,45 @@ enum ARHit {
         }
     }
 
-    static func addCoaching(to view: UIView, session: ARSession) {
+    struct PlaneHit { var position: SIMD3<Float>; var normal: SIMD3<Float> }
+
+    static func trackingNormal(_ frame: ARFrame?) -> Bool {
+        guard let f = frame else { return false }
+        if case .normal = f.camera.trackingState { return true }
+        return false
+    }
+
+    /// Placement hit for the AR measure screen: ONLY a detected plane (existing plane geometry first, then the
+    /// existing infinite plane), never an estimated plane or a loose feature point. Needs normal tracking and a hit
+    /// between 15 cm and 10 m from the camera, so nothing can be dropped on a bad estimate next to the lens.
+    static func planeHit(view: ARSCNView, point: CGPoint, alignments: [ARRaycastQuery.TargetAlignment]) -> PlaneHit? {
+        guard let frame = view.session.currentFrame, trackingNormal(frame) else { return nil }
+        let cam = frame.camera.transform.columns.3
+        let camPos = SIMD3<Float>(cam.x, cam.y, cam.z)
+        for al in alignments {
+            for t in [ARRaycastQuery.Target.existingPlaneGeometry, .existingPlaneInfinite] {
+                guard let q = view.raycastQuery(from: point, allowing: t, alignment: al),
+                      let r = view.session.raycast(q).first else { continue }
+                let c = r.worldTransform.columns.3
+                let pos = SIMD3<Float>(c.x, c.y, c.z)
+                let d = simd_distance(pos, camPos)
+                if d < 0.15 || d > 10 { continue }
+                let n = r.worldTransform.columns.1   // plane hits: local Y is the plane normal
+                return PlaneHit(position: pos, normal: simd_normalize(SIMD3<Float>(n.x, n.y, n.z)))
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func addCoaching(to view: UIView, session: ARSession, goal: ARCoachingOverlayView.Goal = .tracking) -> ARCoachingOverlayView {
         let co = ARCoachingOverlayView()
         co.session = session
-        co.goal = .tracking
+        co.goal = goal
         co.activatesAutomatically = true
         co.frame = view.bounds
         co.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(co)
+        return co
     }
 }

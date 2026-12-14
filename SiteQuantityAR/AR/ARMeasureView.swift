@@ -38,7 +38,7 @@ struct ARMeasureView: View {
     var body: some View {
         ZStack {
             ARViewContainer(view: ctl.sceneView).ignoresSafeArea()
-            Crosshair(color: ctl.hasHit ? .green : .white)
+            Crosshair(color: ctl.hasHit ? .green : Color.gray.opacity(0.75))   // grey until a plane is detected under the cross
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -74,7 +74,7 @@ struct ARMeasureView: View {
                         .disabled(ctl.points.isEmpty)
                     Button { ctl.addPoint() } label: { Label("Add point", systemImage: "plus.circle.fill") }
                         .buttonStyle(PrimaryButtonStyle(color: Brand.amber))
-                        .disabled(target.mode == .distance && ctl.points.count >= 2)
+                        .disabled(!ctl.hasHit || (target.mode == .distance && ctl.points.count >= 2))   // needs a detected plane
                     Button { finish() } label: { Label("Use", systemImage: "checkmark") }
                         .buttonStyle(PrimaryButtonStyle())
                         .disabled(!ctl.isComplete)
@@ -85,6 +85,7 @@ struct ARMeasureView: View {
         }
         .onAppear {
             ctl.mode = target.mode
+            ctl.configure(target)
             ctl.start()
         }
         .onDisappear { ctl.stop() }
@@ -124,10 +125,15 @@ final class MeasureController: NSObject, ObservableObject {
     @Published var hasHit = false
     @Published var failure: String?
     @Published var notice: String?
-    @Published var hint: String = "Move the phone slowly to find the surface…"
+    @Published var hint: String = "Move your phone slowly to scan the floor"
     var noticeToken = 0
     let haptic = UIImpactFeedbackGenerator(style: .light)
     var currentHit: SIMD3<Float>?
+    var currentNormal: SIMD3<Float>?
+    var target: MeasureTarget = .area
+    var coaching: ARCoachingOverlayView?
+    var planeOrigin: SIMD3<Float>?      // polygon corners are locked to the first corner's plane
+    var planeNormal: SIMD3<Float>?
     let root = SCNNode()
     let preview = SCNNode()
     var timer: Timer?
@@ -144,7 +150,23 @@ final class MeasureController: NSObject, ObservableObject {
         sceneView.scene.rootNode.addChildNode(preview)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         sceneView.addGestureRecognizer(tap)
-        ARHit.addCoaching(to: sceneView, session: sceneView.session)
+        coaching = ARHit.addCoaching(to: sceneView, session: sceneView.session, goal: .horizontalPlane)
+    }
+
+    func configure(_ t: MeasureTarget) {
+        target = t
+        coaching?.goal = (t == .area || t == .matArea) ? .horizontalPlane : .anyPlane
+        hint = scanMessage
+    }
+
+    var scanMessage: String {
+        (target == .area || target == .matArea) ? "Move your phone slowly to scan the floor" : "Move your phone slowly to scan the surface"
+    }
+
+    /// Tracking-state hint (insufficient features, excessive motion, …) or the scan message while no plane is under the cross.
+    func hintText() -> String {
+        let frame = sceneView.session.currentFrame
+        return ARHit.trackingNormal(frame) ? scanMessage : ARHit.reason(frame)
     }
 
     /// Tapping the camera view directly places a point where you tapped (buttons sit above this and take their own taps).
@@ -152,10 +174,22 @@ final class MeasureController: NSObject, ObservableObject {
         addPoint(at: g.location(in: sceneView))
     }
 
-    func hit(at p: CGPoint) -> SIMD3<Float>? {
-        ARHit.raycast(session: sceneView.session, viewSize: sceneView.bounds.size, point: p) { t in
-            self.sceneView.raycastQuery(from: p, allowing: t, alignment: .any)
+    /// Detected-plane hit only (never an estimated plane). Polygon corners after the first are projected onto the
+    /// first corner's plane so the area stays flat; floor / area targets look for horizontal planes first.
+    func hit(at p: CGPoint) -> ARHit.PlaneHit? {
+        let al: [ARRaycastQuery.TargetAlignment]
+        if mode == .polygon, let n = planeNormal {
+            al = [abs(n.y) > 0.7 ? .horizontal : .vertical]
+        } else if target == .area || target == .matArea {
+            al = [.horizontal, .vertical]
+        } else {
+            al = [.any]
         }
+        guard var h = ARHit.planeHit(view: sceneView, point: p, alignments: al) else { return nil }
+        if mode == .polygon, let o = planeOrigin, let n = planeNormal {
+            h.position = h.position - simd_dot(h.position - o, n) * n
+        }
+        return h
     }
 
     func flash(_ text: String) {
@@ -192,6 +226,9 @@ final class MeasureController: NSObject, ObservableObject {
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             cfg.sceneReconstruction = .mesh   // LiDAR: sharper raycasts on edges / formwork
         }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            cfg.frameSemantics.insert(.sceneDepth)   // LiDAR depth helps plane detection on shiny floors
+        }
         sceneView.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
         UIApplication.shared.isIdleTimerDisabled = true
         timer?.invalidate()
@@ -211,15 +248,13 @@ final class MeasureController: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    func raycastCenter() -> SIMD3<Float>? {
-        hit(at: CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY))
-    }
-
     func tick() {
-        currentHit = raycastCenter()
-        let h = currentHit != nil
+        let found = hit(at: CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY))
+        currentHit = found?.position
+        currentNormal = found?.normal
+        let h = found != nil
         if h != hasHit { hasHit = h }
-        let newHint = ARHit.reason(sceneView.session.currentFrame)
+        let newHint = hintText()
         if newHint != hint { hint = newHint }
         preview.childNodes.forEach { $0.removeFromParentNode() }
         if let h = currentHit, let last = points.last, !(mode == .distance && points.count >= 2) {
@@ -250,25 +285,32 @@ final class MeasureController: NSObject, ObservableObject {
     func addPoint(at p: CGPoint? = nil) {
         if mode == .distance && points.count >= 2 { return }
         // Re-check right now (the 0.1 s live hit may be stale); never fail silently.
-        let target = p ?? CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
-        guard let h = hit(at: target) ?? (p == nil ? currentHit : nil) else {
-            flash(ARHit.reason(sceneView.session.currentFrame))
+        let tp = p ?? CGPoint(x: sceneView.bounds.midX, y: sceneView.bounds.midY)
+        var found = hit(at: tp)
+        if found == nil, p == nil, let c = currentHit, let n = currentNormal { found = ARHit.PlaneHit(position: c, normal: n) }
+        guard let h = found else {
+            flash(hintText())
             return
         }
-        points.append(h)
+        if points.isEmpty && mode == .polygon {
+            planeOrigin = h.position
+            planeNormal = simd_normalize(h.normal)
+        }
+        points.append(h.position)
         haptic.impactOccurred()
         redraw()
     }
 
     func undo() {
         if !points.isEmpty { points.removeLast() }
+        if points.isEmpty { planeOrigin = nil; planeNormal = nil }
         redraw()
     }
 
     func redraw() {
         root.childNodes.forEach { $0.removeFromParentNode() }
         for (i, p) in points.enumerated() {
-            let s = SCNSphere(radius: 0.008)
+            let s = SCNSphere(radius: 0.01)   // fixed ~1 cm radius in world space, never camera-relative
             s.firstMaterial?.diffuse.contents = UIColor.systemOrange
             s.firstMaterial?.lightingModel = .constant
             let n = SCNNode(geometry: s)
