@@ -11,6 +11,5 @@
 	<dict><key>com.ironaxis.sitequantityar</key><string>SiteQuantityAR AppStore</string></dict>
 	<key>uploadSymbols</key><true/>
 	<key>manageAppVersionAndBuildNumber</key><false/>
-	<key>testFlightInternalTestingOnly</key><true/>
 </dict>
 </plist>

@@ -35,6 +35,13 @@ struct SteelView: View {
         .navigationTitle("Steel placed")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { hideKeyboard() } } }
+        .onAppear {
+            #if SCREENSHOTS
+            if ScreenshotDemo.route == "steelitem", let s = report.steel.first {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { draft = SteelDraft(item: s, isNew: false, start: .manual) }
+            }
+            #endif
+        }
         .sheet(item: $draft) { d in
             SteelEditor(item: d.item, isNew: d.isNew, start: d.start) { saved in
                 store.update(reportID) { r in

@@ -41,9 +41,18 @@ struct RootView: View {
                 }
         }
         .tint(Brand.teal)
+        .onAppear {
+            #if SCREENSHOTS
+            ScreenshotDemo.apply(store: store, path: &path)
+            #endif
+        }
         .task {
+            #if SCREENSHOTS
+            return   // screenshot builds (simulator only): no consent / tracking prompts, no ads
+            #else
             try? await Task.sleep(nanoseconds: 800_000_000)
             AdService.requestConsentThenStart()   // UMP consent -> ATT -> Mobile Ads SDK
+            #endif
         }
     }
 }

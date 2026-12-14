@@ -35,6 +35,13 @@ struct ConcreteView: View {
         .navigationTitle("Concrete")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { hideKeyboard() } } }
+        .onAppear {
+            #if SCREENSHOTS
+            if ScreenshotDemo.route == "element", let e = report.concrete.first {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { draft = ConcreteDraft(element: e, isNew: false, start: .manual) }
+            }
+            #endif
+        }
         .sheet(item: $draft) { d in
             ConcreteEditor(element: d.element, isNew: d.isNew, start: d.start) { saved in
                 store.update(reportID) { r in
